@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: windows-latest
@@ -25,3 +27,15 @@ jobs:
           path: |
             build/Release/PSQGlide.dll
             build/Release/PSQGlide.pdb
+      - name: Publish DLL to the dist branch
+        shell: bash
+        run: |
+          mkdir -p /tmp/dist && cp build/Release/PSQGlide.dll build/Release/PSQGlide.pdb /tmp/dist/
+          cd /tmp/dist
+          git init -q
+          git checkout -q -b dist
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          echo "Built from ${GITHUB_SHA}" > BUILD.txt
+          git add -A && git commit -q -m "PSQGlide build ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" dist
