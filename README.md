@@ -15,5 +15,9 @@ cmake -S . -B build -A x64
 cmake --build build --config Release
 ```
 
+Note: if the environment variable `NoDefaultCurrentDirectoryInExePath` is set (Claude Code sets it), DirectXTK's
+shader step (`CompileShaders.cmd`) fails with "no such file or directory". Clear it before building, e.g. in PowerShell
+`Remove-Item Env:NoDefaultCurrentDirectoryInExePath`.
+
 License: GPL-3.0-or-later. Dependency setup and the fall-timer technique follow Wingflight
 (https://github.com/RoVerehr/Wingflight, GPL-3.0-or-later).
