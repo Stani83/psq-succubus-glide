@@ -6,7 +6,10 @@
 //   * the character controller's fall timer is cleared and the fall start height moved to the current height
 //     (the engine otherwise "lands" a slowly falling actor mid-air every ~6 s -> running animation in the air;
 //     same technique as Wingflight's clearFall, github.com/RoVerehr/Wingflight, GPL-3.0-or-later);
-//   * the downward speed is capped at maxFall (Skyrim units/s) -> a real parachute-like descent, native gravity.
+//   * the downward speed is capped at maxFall (Skyrim units/s) -> a real parachute-like descent, native gravity;
+//   * v1.1: the player's single-play fall clip (MT_JumpFall...) is held before its end-relative JumpLand trigger.
+//     That trigger (~6 s into the fall) is what lands a slowly falling actor mid-air (running animation in the air).
+//     Same technique as Wingflight's held-glide clip guard (src/glide_clip.cpp, GPL-3.0-or-later).
 // Papyrus API (script PSQDJ_Native, all global native):
 //   Function SetGlide(Bool abOn, Float afMaxFallSpeed)
 //   Bool Function IsSupported()          ; player controller stands on ground (surface normal z > 0.45)
@@ -16,11 +19,15 @@
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
+#include <string_view>
 
 namespace
 {
-	constexpr int kVersion = 1;
+	constexpr int kVersion = 2;
 
 	std::atomic<bool>  g_glide{ false };
 	std::atomic<float> g_maxFall{ 50.0f };      // Skyrim units/s
@@ -52,6 +59,98 @@ namespace
 		}
 	}
 
+
+	// ---- held fall clip (v1.1) ----
+	std::array<std::atomic<const RE::hkbCharacter*>, 8> g_characters{};
+	std::atomic<bool> g_loggedClip{ false };
+
+	bool TimedFallClip(std::string_view a_name)
+	{
+		return a_name == "MT_JumpFall" || a_name == "MT_JumpFall.hkx" || a_name == "MT_JumpFallRight.hkx" ||
+		       a_name == "MT_JumpFallBack" || a_name == "MT_JumpFallLeft.hkx" || a_name == "Levitate_JumpFall" ||
+		       a_name == "Levitate_JumpFall.hkx";
+	}
+
+	float ClipStep(float a_dt, float a_time, float a_duration, float a_speed, float a_eventOffset)
+	{
+		if (!std::isfinite(a_dt) || a_dt <= 0 || !std::isfinite(a_time) || a_time < 0 || !std::isfinite(a_duration) ||
+			a_duration <= 0 || !std::isfinite(a_speed) || a_speed <= 0) {
+			return a_dt;
+		}
+		const float stop = a_duration + a_eventOffset - 0.15f;
+		if (stop <= 0) {
+			return a_dt;
+		}
+		if (a_time >= stop) {
+			return 0;
+		}
+		return (std::min)(a_dt, (stop - a_time) / (std::max)(a_speed, 1.0f));
+	}
+
+	void SetClipGuard(RE::PlayerCharacter* a_player, bool a_enabled)
+	{
+		if (!a_enabled || !a_player) {
+			for (auto& c : g_characters) c = nullptr;
+			return;
+		}
+		RE::BSTSmartPointer<RE::BSAnimationGraphManager> manager;
+		if (!a_player->GetAnimationGraphManager(manager) || !manager) {
+			for (auto& c : g_characters) c = nullptr;
+			return;
+		}
+		RE::BSSpinLockGuard lock(manager->GetRuntimeData().updateLock);
+		std::size_t i = 0;
+		for (const auto& graph : manager->graphs) {
+			if (graph && graph->holder == a_player && i < g_characters.size()) {
+				g_characters[i++] = &graph->characterInstance;
+			}
+		}
+		while (i < g_characters.size()) g_characters[i++] = nullptr;
+	}
+
+	struct ClipUpdate
+	{
+		static void thunk(RE::hkbClipGenerator* a_clip, const RE::hkbContext& a_context, float a_dt)
+		{
+			bool selected = false;
+			if (a_context.character) {
+				for (auto& c : g_characters) {
+					if (c.load() == a_context.character) {
+						selected = true;
+						break;
+					}
+				}
+			}
+			if (selected && a_clip && a_clip->name.c_str() && TimedFallClip(a_clip->name.c_str()) &&
+				a_clip->mode == RE::hkbClipGenerator::kModeSinglePlay && a_clip->binding && a_clip->binding->animation &&
+				a_clip->triggers && a_context.behavior && a_context.behavior->data && a_context.behavior->data->stringData) {
+				const auto& names = a_context.behavior->data->stringData->eventNames;
+				for (const auto& trigger : a_clip->triggers->triggers) {
+					const auto id = trigger.event.id;
+					if (!trigger.relativeToEndOfClip || trigger.isAnnotation || std::abs(trigger.localTime + 0.1f) > 0.001f ||
+						static_cast<std::uint32_t>(id) >= static_cast<std::uint32_t>(names.size()) || !names[id].c_str()) {
+						continue;
+					}
+					const std::string_view event = names[id].c_str();
+					if (event != "JumpLand" && event != "JumpLandDirectional") {
+						continue;
+					}
+					const float duration = a_clip->binding->animation->duration - a_clip->cropStartAmountLocalTime -
+					                       a_clip->cropEndAmountLocalTime;
+					const float step = ClipStep(a_dt, a_clip->localTime, duration, a_clip->playbackSpeed, trigger.localTime);
+					if (step < a_dt && !g_loggedClip.exchange(true)) {
+						SKSE::log::info("holding fall clip {} at {:.2f}/{:.2f} s (before its JumpLand trigger)",
+							a_clip->name.c_str(), a_clip->localTime, duration);
+					}
+					a_dt = step;
+					break;
+				}
+			}
+			original(a_clip, a_context, a_dt);
+		}
+		static inline REL::Relocation<decltype(thunk)> original;
+	};
+
 	struct PlayerUpdate
 	{
 		static void thunk(RE::PlayerCharacter* a_player, float a_delta)
@@ -60,6 +159,7 @@ namespace
 			if (controller) {
 				const bool supported = PhysicalSupported(controller);
 				g_supported = supported;
+				SetClipGuard(a_player, g_glide.load() && !supported);
 				if (g_glide.load() && !supported) {
 					if (!g_loggedFirstGlide.exchange(true)) {
 						SKSE::log::info("glide active (maxFall={:.1f} units/s)", g_maxFall.load());
@@ -118,7 +218,7 @@ namespace
 
 extern "C" __declspec(dllexport) constinit SKSE::PluginVersionData SKSEPlugin_Version = [] {
 	SKSE::PluginVersionData v;
-	v.PluginVersion({ 1, 0, 0, 0 });
+	v.PluginVersion({ 1, 1, 0, 0 });
 	v.PluginName("PSQGlide");
 	v.AuthorName("Stani83");
 	v.UsesAddressLibrary();
@@ -133,7 +233,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SKSE::QueryInterfac
 	}
 	a_info->infoVersion = SKSE::PluginInfo::kVersion;
 	a_info->name = "PSQGlide";
-	a_info->version = REL::Version(1, 0, 0, 0).pack();
+	a_info->version = REL::Version(1, 1, 0, 0).pack();
 	return !a_skse->IsEditor();
 }
 
@@ -144,6 +244,8 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface*
 
 	REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_PlayerCharacter[0] };
 	PlayerUpdate::original = vtbl.write_vfunc(0xAD, PlayerUpdate::thunk);
+	REL::Relocation<std::uintptr_t> clipVtbl{ RE::VTABLE_hkbClipGenerator[0] };
+	ClipUpdate::original = clipVtbl.write_vfunc(5, ClipUpdate::thunk);
 
 	if (!SKSE::GetPapyrusInterface()->Register(Papyrus::Register)) {
 		SKSE::log::error("Papyrus registration failed");
