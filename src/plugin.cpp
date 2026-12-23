@@ -10,6 +10,9 @@
 //   * v1.1: the player's single-play fall clip (MT_JumpFall...) is held before its end-relative JumpLand trigger.
 //     That trigger (~6 s into the fall) is what lands a slowly falling actor mid-air (running animation in the air).
 //     Same technique as Wingflight's held-glide clip guard (src/glide_clip.cpp, GPL-3.0-or-later).
+//   * v1.2: if the glide goes on while the animation graph is NOT in a jump state (brushed a ledge / slid off a slope),
+//     JumpFall is sent to the graph. The engine sends it from the fall timer, which this plugin keeps at zero,
+//     so the player would keep the running animation in the air until the ground.
 // Papyrus API (script PSQDJ_Native, all global native):
 //   Function SetGlide(Bool abOn, Float afMaxFallSpeed)
 //   Bool Function IsSupported()          ; player controller stands on ground (surface normal z > 0.45)
@@ -27,7 +30,7 @@
 
 namespace
 {
-	constexpr int kVersion = 2;
+	constexpr int kVersion = 3;
 
 	std::atomic<bool>  g_glide{ false };
 	std::atomic<float> g_maxFall{ 50.0f };      // Skyrim units/s
@@ -151,6 +154,54 @@ namespace
 		static inline REL::Relocation<decltype(thunk)> original;
 	};
 
+	// ---- fall pose recovery (v1.2), main thread only ----
+	constexpr float kAirDelay = 0.10f;    // s without ground before the graph is corrected
+	constexpr float kRetryDelay = 0.40f;  // s between attempts
+	constexpr int   kMaxAttempts = 4;     // per airborne period in a non-jump state
+	float g_airTime{ 0.0f };
+	float g_retryTime{ 0.0f };
+	int   g_attempts{ 0 };
+	int   g_loggedFixes{ 0 };
+
+	void ResetFallPose()
+	{
+		g_airTime = 0.0f;
+		g_retryTime = 0.0f;
+		g_attempts = 0;
+	}
+
+	void KeepFallPose(RE::PlayerCharacter* a_player, float a_delta)
+	{
+		if (!std::isfinite(a_delta) || a_delta <= 0.0f) {
+			return;
+		}
+		g_airTime += a_delta;
+		g_retryTime -= a_delta;
+		bool inJump = false;
+		if (!a_player->GetGraphVariableBool("bInJumpState", inJump)) {
+			return;
+		}
+		if (inJump) {
+			if (g_attempts > 0 && g_loggedFixes < 50) {
+				SKSE::log::info("graph is back in the fall state after {} JumpFall", g_attempts);
+			}
+			g_attempts = 0;
+			g_retryTime = 0.0f;
+			return;
+		}
+		if (g_airTime < kAirDelay || g_retryTime > 0.0f || g_attempts >= kMaxAttempts || g_vz.load() > -20.0f) {
+			return;
+		}
+		const bool accepted = a_player->NotifyAnimationGraph("JumpFall");
+		++g_attempts;
+		g_retryTime = kRetryDelay;
+		if (g_loggedFixes < 50) {
+			++g_loggedFixes;
+			SKSE::log::info("ground animation in the air -> JumpFall #{} (accepted={}, air {:.2f} s, vz {:.0f})",
+				g_attempts, accepted, g_airTime, g_vz.load());
+		}
+	}
+
 	struct PlayerUpdate
 	{
 		static void thunk(RE::PlayerCharacter* a_player, float a_delta)
@@ -165,6 +216,9 @@ namespace
 						SKSE::log::info("glide active (maxFall={:.1f} units/s)", g_maxFall.load());
 					}
 					ApplyGlide(controller);
+					KeepFallPose(a_player, a_delta);
+				} else {
+					ResetFallPose();
 				}
 			}
 			original(a_player, a_delta);
@@ -218,7 +272,7 @@ namespace
 
 extern "C" __declspec(dllexport) constinit SKSE::PluginVersionData SKSEPlugin_Version = [] {
 	SKSE::PluginVersionData v;
-	v.PluginVersion({ 1, 1, 0, 0 });
+	v.PluginVersion({ 1, 2, 0, 0 });
 	v.PluginName("PSQGlide");
 	v.AuthorName("Stani83");
 	v.UsesAddressLibrary();
@@ -233,7 +287,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SKSE::QueryInterfac
 	}
 	a_info->infoVersion = SKSE::PluginInfo::kVersion;
 	a_info->name = "PSQGlide";
-	a_info->version = REL::Version(1, 1, 0, 0).pack();
+	a_info->version = REL::Version(1, 2, 0, 0).pack();
 	return !a_skse->IsEditor();
 }
 
