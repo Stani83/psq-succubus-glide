@@ -13,6 +13,8 @@
 //   * v1.2: if the glide goes on while the animation graph is NOT in a jump state (brushed a ledge / slid off a slope),
 //     JumpFall is sent to the graph. The engine sends it from the fall timer, which this plugin keeps at zero,
 //     so the player would keep the running animation in the air until the ground.
+//   * v1.2.1: crash fix - the character controller is fetched again after the original player update
+//     (a race switch replaces it there; the stale pointer ended in a pure virtual call -> abort).
 // Papyrus API (script PSQDJ_Native, all global native):
 //   Function SetGlide(Bool abOn, Float afMaxFallSpeed)
 //   Bool Function IsSupported()          ; player controller stands on ground (surface normal z > 0.45)
@@ -222,7 +224,12 @@ namespace
 				}
 			}
 			original(a_player, a_delta);
-			if (controller) {
+			// v1.2.1: the engine can destroy and replace the character controller inside the player update
+			// (race switch: SetRace, vampire/werewolf form...). Never reuse the pointer taken before it.
+			controller = a_player ? a_player->GetCharController() : nullptr;
+			if (!controller) {
+				g_vz = 0.0f;
+			} else {
 				if (g_glide.load() && !PhysicalSupported(controller)) {
 					ApplyGlide(controller);
 				}
@@ -272,7 +279,7 @@ namespace
 
 extern "C" __declspec(dllexport) constinit SKSE::PluginVersionData SKSEPlugin_Version = [] {
 	SKSE::PluginVersionData v;
-	v.PluginVersion({ 1, 2, 0, 0 });
+	v.PluginVersion({ 1, 2, 1, 0 });
 	v.PluginName("PSQGlide");
 	v.AuthorName("Stani83");
 	v.UsesAddressLibrary();
@@ -287,14 +294,14 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SKSE::QueryInterfac
 	}
 	a_info->infoVersion = SKSE::PluginInfo::kVersion;
 	a_info->name = "PSQGlide";
-	a_info->version = REL::Version(1, 2, 0, 0).pack();
+	a_info->version = REL::Version(1, 2, 1, 0).pack();
 	return !a_skse->IsEditor();
 }
 
 extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse);
-	SKSE::log::info("PSQGlide {} loaded", kVersion);
+	SKSE::log::info("PSQGlide 1.2.1 loaded (API {})", kVersion);
 
 	REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_PlayerCharacter[0] };
 	PlayerUpdate::original = vtbl.write_vfunc(0xAD, PlayerUpdate::thunk);
